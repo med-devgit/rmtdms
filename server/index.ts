@@ -4,7 +4,7 @@ import cors from 'cors';
 import { Pool } from 'pg';
 import bcrypt from 'bcryptjs';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { callMoodle, getMoodleConfig, MoodleApiError } from './moodle';
+import { callMoodle, getMoodleConfig, MoodleApiError } from './moodle.js';
 
 const port = Number(process.env.API_PORT || 3004);
 const databaseUrl = process.env.DATABASE_URL;
