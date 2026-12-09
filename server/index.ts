@@ -80,21 +80,63 @@ if (process.env.NODE_ENV === 'production' && !isVercel) {
   validateSecretValue('MOODLE_TOKEN', process.env.MOODLE_TOKEN);
 }
 
+const AUTH_COOKIE_NAME = 'dms_session';
+const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
+
+const parseCookieValue = (cookieHeader: string | undefined, name: string): string => {
+  if (!cookieHeader) return '';
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(`${name}=`)) {
+      return decodeURIComponent(trimmed.slice(name.length + 1));
+    }
+  }
+  return '';
+};
+
+const setSessionCookie = (response: express.Response, token: string, remember = false) => {
+  const isSecure = process.env.NODE_ENV === 'production' || isVercel;
+  const parts = [
+    `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    ...(remember ? [`Max-Age=${SESSION_MAX_AGE_SECONDS}`] : []),
+    ...(isSecure ? ['Secure'] : []),
+  ];
+  response.setHeader('Set-Cookie', parts.join('; '));
+};
+
+const clearSessionCookie = (response: express.Response) => {
+  const isSecure = process.env.NODE_ENV === 'production' || isVercel;
+  const parts = [
+    `${AUTH_COOKIE_NAME}=`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=0',
+    ...(isSecure ? ['Secure'] : []),
+  ];
+  response.setHeader('Set-Cookie', parts.join('; '));
+};
+
 const createToken = (user: { id: string; role: string; tokenVersion?: number }) => {
   const payload = Buffer.from(JSON.stringify({
     id: user.id,
     role: user.role,
     tv: Number(user.tokenVersion ?? 1),
-    exp: Date.now() + 8 * 60 * 60 * 1000,
+    exp: Date.now() + SESSION_MAX_AGE_SECONDS * 1000,
   })).toString('base64url');
   const signature = createHmac('sha256', authSecret).update(payload).digest('base64url');
   return `${payload}.${signature}`;
 };
 
 const getAuthenticatedUser = (request: express.Request) => {
-  const token = request.headers.authorization?.startsWith('Bearer ')
+  const cookieToken = parseCookieValue(request.headers.cookie, AUTH_COOKIE_NAME);
+  const bearerToken = request.headers.authorization?.startsWith('Bearer ')
     ? request.headers.authorization.slice(7)
     : '';
+  const token = cookieToken || bearerToken;
   const [payload, signature] = token.split('.');
   if (!payload || !signature) return null;
   const expected = createHmac('sha256', authSecret).update(payload).digest('base64url');
@@ -108,6 +150,7 @@ const getAuthenticatedUser = (request: express.Request) => {
 app.set('trust proxy', 1);
 app.use(cors({
   origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin.replace(/\/$/, ''))),
+  credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Authorization', 'Content-Type'],
   maxAge: 86400,
@@ -230,6 +273,44 @@ const initializeDatabase = async () => {
       reset_at TIMESTAMPTZ NOT NULL
     )
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id BIGSERIAL PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      actor_id TEXT,
+      actor_username TEXT,
+      ip_address TEXT,
+      target_id TEXT,
+      details JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+};
+
+const logAuditEvent = async (params: {
+  eventType: string;
+  actorId?: string | null;
+  actorUsername?: string | null;
+  ipAddress?: string | null;
+  targetId?: string | null;
+  details?: Record<string, unknown>;
+}) => {
+  try {
+    await pool.query(
+      `INSERT INTO audit_logs (event_type, actor_id, actor_username, ip_address, target_id, details)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [
+        params.eventType,
+        params.actorId || null,
+        params.actorUsername || null,
+        (params.ipAddress || '').slice(0, 100) || null,
+        params.targetId || null,
+        JSON.stringify(params.details || {}),
+      ],
+    );
+  } catch {
+    // Do not block primary operations if audit_logs has not been migrated yet.
+  }
 };
 
 const publicUserFields = `id, name, username, COALESCE(email, '') AS email, role, status, department,
@@ -242,7 +323,18 @@ const getConfiguredAdmin = () => ({
   password: process.env.ADMIN_PASSWORD || '',
 });
 
-app.get('/api/health', async (_request, response) => {
+const healthRequests = new Map<string, { count: number; resetAt: number }>();
+app.get('/api/health', async (request, response) => {
+  const ipKey = (request.ip || 'unknown').slice(0, 100);
+  const now = Date.now();
+  const current = healthRequests.get(ipKey);
+  const entry = !current || current.resetAt <= now ? { count: 0, resetAt: now + 60_000 } : current;
+  entry.count += 1;
+  healthRequests.set(ipKey, entry);
+  if (entry.count > 30) {
+    response.status(429).json({ error: 'Too many health check requests.' });
+    return;
+  }
   try {
     await pool.query('SELECT 1');
     response.json({ status: 'ok', database: 'connected' });
@@ -251,8 +343,17 @@ app.get('/api/health', async (_request, response) => {
   }
 });
 
+app.post('/api/auth/logout', async (request, response) => {
+  const tokenUser = getAuthenticatedUser(request);
+  clearSessionCookie(response);
+  if (tokenUser) {
+    void logAuditEvent({ eventType: 'logout', actorId: tokenUser.id, ipAddress: request.ip });
+  }
+  response.json({ loggedOut: true });
+});
+
 app.use('/api', async (request, response, next) => {
-  if (request.path === '/health' || request.path === '/auth/login') {
+  if (request.path === '/health' || request.path === '/auth/login' || request.path === '/auth/logout') {
     next();
     return;
   }
@@ -394,6 +495,8 @@ app.post('/api/auth/register', async (request, response) => {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [user.id, user.name, user.username, user.email, user.role, user.status, user.department, passwordHash, user.mustChangePassword],
     );
+    const actor = response.locals.authenticatedUser as { id?: string } | undefined;
+    void logAuditEvent({ eventType: 'account_created', actorId: actor?.id, ipAddress: request.ip, targetId: user.id, details: { username: user.username, role: user.role } });
     response.status(201).json({ user });
   } catch (error) {
     console.error('Failed to create account', error);
@@ -468,6 +571,7 @@ app.post('/api/auth/login', async (request, response) => {
   ]);
   if (ipCheck.blocked || userCheck.blocked) {
     const retryAfter = Math.max(ipCheck.retryAfterSeconds, userCheck.retryAfterSeconds);
+    void logAuditEvent({ eventType: 'login_rate_limited', actorUsername: username, ipAddress: clientIp });
     response.setHeader('Retry-After', String(retryAfter));
     response.status(429).json({ error: `Too many failed login attempts. Try again in ${Math.ceil(retryAfter / 60)} minute(s).` });
     return;
@@ -505,23 +609,33 @@ app.post('/api/auth/login', async (request, response) => {
     const result = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash", COALESCE(token_version, 1) AS "tokenVersion" FROM app_users WHERE username = $1`, [username]);
     const account = result.rows[0];
     if (!account || !(await bcrypt.compare(password, account.passwordHash))) {
-      await Promise.all([recordFailedLogin(ipKey), recordFailedLogin(userKey)]);
+      await Promise.all([
+        recordFailedLogin(ipKey),
+        recordFailedLogin(userKey),
+        logAuditEvent({ eventType: 'login_failed', actorUsername: username, ipAddress: clientIp }),
+      ]);
       response.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
     if (account.status !== 'active') {
-      await recordFailedLogin(ipKey);
+      await Promise.all([
+        recordFailedLogin(ipKey),
+        logAuditEvent({ eventType: 'login_inactive_blocked', actorId: account.id, actorUsername: username, ipAddress: clientIp }),
+      ]);
       response.status(403).json({ error: 'This account is inactive. Contact an administrator.' });
       return;
     }
     await Promise.all([
       pool.query('UPDATE app_users SET last_login = NOW() WHERE id = $1', [account.id]),
       clearLoginAttempts(userKey),
+      logAuditEvent({ eventType: 'login_success', actorId: account.id, actorUsername: username, ipAddress: clientIp }),
     ]);
     const token = createToken(account);
+    const remember = Boolean(request.body?.remember);
+    setSessionCookie(response, token, remember);
     delete account.passwordHash;
     delete account.tokenVersion;
-    response.json({ user: account, token });
+    response.json({ user: account });
   } catch (error) {
     console.error('Failed to authenticate account', error);
     response.status(500).json({ error: 'Unable to authenticate. Check that the API and database are running.' });
@@ -558,7 +672,9 @@ app.post('/api/auth/change-password', async (request, response) => {
       [passwordHash, userId],
     );
     const newToken = createToken({ id: userId, role: account.role, tokenVersion: updated.rows[0]?.tokenVersion ?? 2 });
-    response.json({ changed: true, token: newToken });
+    setSessionCookie(response, newToken, true);
+    void logAuditEvent({ eventType: 'password_changed', actorId: userId, ipAddress: request.ip });
+    response.json({ changed: true });
   } catch (error) {
     console.error('Failed to change password', error);
     response.status(500).json({ error: 'Failed to change password.' });
@@ -611,10 +727,32 @@ app.post('/api/users/:id/reset-password', async (request, response) => {
       'UPDATE app_users SET password_hash = $1, must_change_password = TRUE, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2',
       [passwordHash, request.params.id],
     );
+    void logAuditEvent({ eventType: 'password_reset', actorId: authenticatedUser.id, ipAddress: request.ip, targetId: request.params.id });
     response.json({ reset: true, mustChangePassword: true });
   } catch (error) {
     console.error('Failed to reset user password', error);
     response.status(500).json({ error: 'Unable to reset the user password.' });
+  }
+});
+
+app.get('/api/audit-logs', async (_request, response) => {
+  const authenticatedUser = response.locals.authenticatedUser as { role: string };
+  if (authenticatedUser.role !== 'superadmin') {
+    response.status(403).json({ error: 'Only a Superadmin can view security audit logs.' });
+    return;
+  }
+  try {
+    const result = await pool.query(
+      `SELECT id, event_type AS "eventType", actor_id AS "actorId", actor_username AS "actorUsername",
+              ip_address AS "ipAddress", target_id AS "targetId", details, created_at AS "createdAt"
+       FROM audit_logs
+       ORDER BY created_at DESC
+       LIMIT 100`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error('Failed to load audit logs', error);
+    response.status(500).json({ error: 'Unable to load audit logs.' });
   }
 });
 
@@ -1003,11 +1141,24 @@ app.get('/api/batches', async (_request, response) => {
   }
 });
 
+const validateContactBatchPayload = (batch: unknown, batchId: string): string | null => {
+  if (!batch || typeof batch !== 'object' || Array.isArray(batch)) return 'Request body must include a valid batch object.';
+  if (!batchId || batchId.length > 120) return 'Batch ID is invalid or too long.';
+  const b = batch as Record<string, unknown>;
+  if (typeof b.name === 'string' && b.name.length > 300) return 'Batch name is too long.';
+  if (typeof b.description === 'string' && b.description.length > 2000) return 'Batch description is too long.';
+  if (b.records !== undefined && (!Array.isArray(b.records) || b.records.length > 5000)) return 'Batch records must be an array of at most 5,000 items.';
+  if (b.groups !== undefined && (!Array.isArray(b.groups) || b.groups.length > 200)) return 'Batch groups must be an array of at most 200 items.';
+  if (b.hiddenColumns !== undefined && (!Array.isArray(b.hiddenColumns) || b.hiddenColumns.length > 100)) return 'hiddenColumns must be an array of at most 100 items.';
+  return null;
+};
+
 app.put('/api/batches/:id', async (request, response) => {
   const batch = request.body?.batch;
   const batchId = request.params.id;
-  if (!batch || typeof batch !== 'object' || !batchId) {
-    response.status(400).json({ error: 'Request body must include a valid batch object.' });
+  const validationError = validateContactBatchPayload(batch, batchId);
+  if (validationError) {
+    response.status(400).json({ error: validationError });
     return;
   }
   const batchYear = Number.isInteger(Number(batch.year)) ? Number(batch.year) : null;
@@ -1047,9 +1198,16 @@ app.put('/api/batches/:id', async (request, response) => {
 
 app.put('/api/batches', async (request, response) => {
   const batches = request.body?.batches;
-  if (!Array.isArray(batches)) {
-    response.status(400).json({ error: 'Request body must include a batches array.' });
+  if (!Array.isArray(batches) || batches.length > 100) {
+    response.status(400).json({ error: 'Request body must include a batches array (max 100 batches).' });
     return;
+  }
+  for (const batch of batches) {
+    const validationError = validateContactBatchPayload(batch, typeof batch?.id === 'string' ? batch.id : '');
+    if (validationError) {
+      response.status(400).json({ error: validationError });
+      return;
+    }
   }
 
   const client = await pool.connect();
@@ -1097,6 +1255,8 @@ app.delete('/api/batches/:id', async (request, response) => {
       response.status(404).json({ error: 'Contact batch not found.' });
       return;
     }
+    const actor = response.locals.authenticatedUser as { id?: string } | undefined;
+    void logAuditEvent({ eventType: 'batch_deleted', actorId: actor?.id, ipAddress: request.ip, targetId: request.params.id });
     response.status(204).send();
   } catch (error) {
     await client.query('ROLLBACK');
@@ -1248,9 +1408,19 @@ app.post('/api/records/import', async (request, response) => {
     response.status(400).json({ error: 'Request body must include a records array.' });
     return;
   }
+  if (records.length > 1000) {
+    response.status(400).json({ error: 'A single import request can contain at most 1,000 records. Please chunk larger imports.' });
+    return;
+  }
   if (records.length === 0) {
     response.status(201).json({ imported: 0 });
     return;
+  }
+  for (const record of records) {
+    if (!record || typeof record !== 'object' || typeof record.id !== 'string' || !record.id.trim() || record.id.length > 120) {
+      response.status(400).json({ error: 'Each imported record must be an object with a valid id.' });
+      return;
+    }
   }
 
   const client = await pool.connect();
@@ -1296,6 +1466,8 @@ app.post('/api/records/import', async (request, response) => {
       );
     }
     await client.query('COMMIT');
+    const actor = response.locals.authenticatedUser as { id?: string } | undefined;
+    void logAuditEvent({ eventType: 'records_imported', actorId: actor?.id, ipAddress: request.ip, details: { count: records.length } });
     response.status(201).json({ imported: records.length });
   } catch (error) {
     await client.query('ROLLBACK');

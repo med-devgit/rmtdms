@@ -1,24 +1,23 @@
 import { ContactBatch, DataRecord, User, UserRole } from '../types';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
-const TOKEN_KEY = 'dms_auth_token_v1';
-const getAuthToken = () => sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
-const clearAuthToken = () => {
-  sessionStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(TOKEN_KEY);
+const LEGACY_TOKEN_KEY = 'dms_auth_token_v1';
+const clearLegacyAuthToken = () => {
+  sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
 };
 
 const request = async (path: string, init?: RequestInit) => {
-  const token = getAuthToken();
   const response = await fetch(`${API_URL}${path}`, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init?.headers || {}) },
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
 
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    if (response.status === 401 && path !== '/api/auth/login') {
-      clearAuthToken();
+    if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/session') {
+      clearLegacyAuthToken();
       window.dispatchEvent(new Event('dms:auth-expired'));
     }
     if (response.status === 403 && body.error === 'A password change is required before accessing the system.') {
@@ -37,31 +36,27 @@ export const api = {
     return request('/api/auth/register', { method: 'POST', body: JSON.stringify(account) });
   },
 
-  async loginAccount(username: string, password: string): Promise<{ user: User; token: string }> {
-    return request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) });
+  async loginAccount(username: string, password: string, remember = false): Promise<{ user: User }> {
+    clearLegacyAuthToken();
+    return request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password, remember }) });
   },
 
-  hasAuthToken() { return Boolean(getAuthToken()); },
-  setAuthToken(token: string, remember = false) {
-    clearAuthToken();
-    (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, token);
+  async logoutAccount(): Promise<void> {
+    clearLegacyAuthToken();
+    await request('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
   },
-  clearAuthToken,
+
+  clearAuthToken: clearLegacyAuthToken,
 
   async getSession(): Promise<{ user: User }> {
     return request('/api/auth/session');
   },
 
   async changePassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
-    const result = await request('/api/auth/change-password', {
+    await request('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ userId, currentPassword, newPassword }),
-    }) as { changed?: boolean; token?: string } | undefined;
-    if (result?.token) {
-      const remember = Boolean(localStorage.getItem(TOKEN_KEY));
-      clearAuthToken();
-      (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, result.token);
-    }
+    });
   },
 
   async getUsers(): Promise<User[]> {

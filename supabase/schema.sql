@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   reset_at TIMESTAMPTZ NOT NULL
 );
 
+-- Security audit trail table
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  actor_id TEXT,
+  actor_username TEXT,
+  ip_address TEXT,
+  target_id TEXT,
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS audit_logs_created_at_idx ON audit_logs (created_at DESC);
+
 -- Enable Row Level Security (RLS) with NO public policies.
 -- This blocks Supabase's public PostgREST Data API (anon/authenticated keys)
 -- while allowing your Express backend (postgres role via DATABASE_URL) full access.
@@ -99,3 +113,4 @@ ALTER TABLE public.quiz_batches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.statistics_batches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.app_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.login_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;

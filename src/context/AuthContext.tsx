@@ -25,13 +25,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
   useEffect(() => {
+    api.clearAuthToken();
     localStorage.removeItem('dms_current_user_session_v2');
     let cancelled = false;
     const restoreSession = async () => {
-      if (!api.hasAuthToken()) {
-        if (!cancelled) setIsAuthLoading(false);
-        return;
-      }
       try {
         const result = await api.getSession();
         if (!cancelled) setUser(result.user);
@@ -60,8 +57,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = async (username: string, password?: string, remember = false) => {
     try {
-      const result = await api.loginAccount(username, password || '');
-      api.setAuthToken(result.token, remember);
+      const result = await api.loginAccount(username, password || '', remember);
       setUser(result.user);
       return { success: true };
     } catch (error) {
@@ -80,7 +76,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
     }
     setUser(null);
-    api.clearAuthToken();
+    void api.logoutAccount();
   };
 
   const updateProfile = (updated: Partial<User>) => {
