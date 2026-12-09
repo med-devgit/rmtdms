@@ -80,8 +80,13 @@ if (process.env.NODE_ENV === 'production' && !isVercel) {
   validateSecretValue('MOODLE_TOKEN', process.env.MOODLE_TOKEN);
 }
 
-const createToken = (user: { id: string; role: string }) => {
-  const payload = Buffer.from(JSON.stringify({ id: user.id, role: user.role, exp: Date.now() + 8 * 60 * 60 * 1000 })).toString('base64url');
+const createToken = (user: { id: string; role: string; tokenVersion?: number }) => {
+  const payload = Buffer.from(JSON.stringify({
+    id: user.id,
+    role: user.role,
+    tv: Number(user.tokenVersion ?? 1),
+    exp: Date.now() + 8 * 60 * 60 * 1000,
+  })).toString('base64url');
   const signature = createHmac('sha256', authSecret).update(payload).digest('base64url');
   return `${payload}.${signature}`;
 };
@@ -95,11 +100,12 @@ const getAuthenticatedUser = (request: express.Request) => {
   const expected = createHmac('sha256', authSecret).update(payload).digest('base64url');
   if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString()) as { id: string; role: string; exp: number };
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString()) as { id: string; role: string; tv?: number; exp: number };
     return parsed.exp > Date.now() ? parsed : null;
   } catch { return null; }
 };
 
+app.set('trust proxy', 1);
 app.use(cors({
   origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin.replace(/\/$/, ''))),
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -210,12 +216,20 @@ const initializeDatabase = async () => {
     )
   `);
   await pool.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS username TEXT');
+  await pool.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1');
   await pool.query("UPDATE app_users SET username = email WHERE username IS NULL OR username = ''");
   await pool.query('ALTER TABLE app_users ALTER COLUMN username SET NOT NULL');
   await pool.query('ALTER TABLE app_users ALTER COLUMN email DROP NOT NULL');
   await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_username_key ON app_users (username)');
   await pool.query(`UPDATE app_users SET role = 'admin' WHERE role = 'editor'`);
   await pool.query(`UPDATE app_users SET role = 'user' WHERE role = 'viewer'`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS login_attempts (
+      key TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      reset_at TIMESTAMPTZ NOT NULL
+    )
+  `);
 };
 
 const publicUserFields = `id, name, username, COALESCE(email, '') AS email, role, status, department,
@@ -249,13 +263,18 @@ app.use('/api', async (request, response, next) => {
   }
   try {
     const result = await pool.query(
-      `SELECT id, role, status, must_change_password AS "mustChangePassword"
+      `SELECT id, role, status, must_change_password AS "mustChangePassword",
+              COALESCE(token_version, 1) AS "tokenVersion"
        FROM app_users WHERE id = $1`,
       [tokenUser.id],
     );
     const authenticatedUser = result.rows[0];
     if (!authenticatedUser || authenticatedUser.status !== 'active') {
       response.status(401).json({ error: 'The account is unavailable or inactive.' });
+      return;
+    }
+    if (Number(tokenUser.tv ?? 1) !== Number(authenticatedUser.tokenVersion ?? 1)) {
+      response.status(401).json({ error: 'Your session has expired. Please sign in again.' });
       return;
     }
     response.locals.authenticatedUser = authenticatedUser;
@@ -382,6 +401,53 @@ app.post('/api/auth/register', async (request, response) => {
   }
 });
 
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_IP_ATTEMPTS = 15;
+const LOGIN_MAX_USER_ATTEMPTS = 10;
+
+const checkLoginLimit = async (key: string, maxAttempts: number): Promise<{ blocked: boolean; retryAfterSeconds: number }> => {
+  try {
+    const { rows } = await pool.query(
+      'SELECT attempts, reset_at FROM login_attempts WHERE key = $1',
+      [key],
+    );
+    const row = rows[0];
+    if (!row) return { blocked: false, retryAfterSeconds: 0 };
+    const resetAtMs = new Date(row.reset_at).getTime();
+    if (resetAtMs <= Date.now()) return { blocked: false, retryAfterSeconds: 0 };
+    if (Number(row.attempts) >= maxAttempts) {
+      return { blocked: true, retryAfterSeconds: Math.max(1, Math.ceil((resetAtMs - Date.now()) / 1000)) };
+    }
+    return { blocked: false, retryAfterSeconds: 0 };
+  } catch {
+    return { blocked: false, retryAfterSeconds: 0 };
+  }
+};
+
+const recordFailedLogin = async (key: string) => {
+  try {
+    const nextResetAt = new Date(Date.now() + LOGIN_WINDOW_MS).toISOString();
+    await pool.query(
+      `INSERT INTO login_attempts (key, attempts, reset_at)
+       VALUES ($1, 1, $2)
+       ON CONFLICT (key) DO UPDATE SET
+         attempts = CASE WHEN login_attempts.reset_at <= NOW() THEN 1 ELSE login_attempts.attempts + 1 END,
+         reset_at = CASE WHEN login_attempts.reset_at <= NOW() THEN EXCLUDED.reset_at ELSE login_attempts.reset_at END`,
+      [key, nextResetAt],
+    );
+  } catch {
+    // Do not block login if login_attempts table has not been migrated yet.
+  }
+};
+
+const clearLoginAttempts = async (key: string) => {
+  try {
+    await pool.query('DELETE FROM login_attempts WHERE key = $1', [key]);
+  } catch {
+    // Ignore if table not yet migrated.
+  }
+};
+
 app.post('/api/auth/login', async (request, response) => {
   const username = String(request.body?.username || '').trim().toLowerCase();
   const password = String(request.body?.password || '');
@@ -392,9 +458,24 @@ app.post('/api/auth/login', async (request, response) => {
     return;
   }
 
+  const clientIp = (request.ip || 'unknown').slice(0, 100);
+  const ipKey = `ip:${clientIp}`;
+  const userKey = `user:${username}`;
+
+  const [ipCheck, userCheck] = await Promise.all([
+    checkLoginLimit(ipKey, LOGIN_MAX_IP_ATTEMPTS),
+    checkLoginLimit(userKey, LOGIN_MAX_USER_ATTEMPTS),
+  ]);
+  if (ipCheck.blocked || userCheck.blocked) {
+    const retryAfter = Math.max(ipCheck.retryAfterSeconds, userCheck.retryAfterSeconds);
+    response.setHeader('Retry-After', String(retryAfter));
+    response.status(429).json({ error: `Too many failed login attempts. Try again in ${Math.ceil(retryAfter / 60)} minute(s).` });
+    return;
+  }
+
   try {
     if (configuredAdmin.username && configuredAdmin.password && username === configuredAdmin.username) {
-      let adminResult = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash" FROM app_users WHERE username = $1`, [username]);
+      let adminResult = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash", COALESCE(token_version, 1) AS "tokenVersion" FROM app_users WHERE username = $1`, [username]);
       if (!adminResult.rowCount) {
         if (configuredAdmin.email) {
           const legacyAdmin = await pool.query('SELECT id FROM app_users WHERE email = $1', [configuredAdmin.email]);
@@ -416,24 +497,31 @@ app.post('/api/auth/login', async (request, response) => {
             [configuredAdmin.username, passwordHash],
           );
         }
-        adminResult = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash" FROM app_users WHERE username = $1`, [username]);
+        adminResult = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash", COALESCE(token_version, 1) AS "tokenVersion" FROM app_users WHERE username = $1`, [username]);
       }
       await pool.query(`UPDATE app_users SET role = 'superadmin' WHERE username = $1`, [configuredAdmin.username]);
     }
 
-    const result = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash" FROM app_users WHERE username = $1`, [username]);
+    const result = await pool.query(`SELECT ${publicUserFields}, password_hash AS "passwordHash", COALESCE(token_version, 1) AS "tokenVersion" FROM app_users WHERE username = $1`, [username]);
     const account = result.rows[0];
     if (!account || !(await bcrypt.compare(password, account.passwordHash))) {
+      await Promise.all([recordFailedLogin(ipKey), recordFailedLogin(userKey)]);
       response.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
     if (account.status !== 'active') {
+      await recordFailedLogin(ipKey);
       response.status(403).json({ error: 'This account is inactive. Contact an administrator.' });
       return;
     }
-    await pool.query('UPDATE app_users SET last_login = NOW() WHERE id = $1', [account.id]);
+    await Promise.all([
+      pool.query('UPDATE app_users SET last_login = NOW() WHERE id = $1', [account.id]),
+      clearLoginAttempts(userKey),
+    ]);
+    const token = createToken(account);
     delete account.passwordHash;
-    response.json({ user: account, token: createToken(account) });
+    delete account.tokenVersion;
+    response.json({ user: account, token });
   } catch (error) {
     console.error('Failed to authenticate account', error);
     response.status(500).json({ error: 'Unable to authenticate. Check that the API and database are running.' });
@@ -444,7 +532,7 @@ app.post('/api/auth/change-password', async (request, response) => {
   const userId = String(request.body?.userId || '');
   const currentPassword = String(request.body?.currentPassword || '');
   const newPassword = String(request.body?.newPassword || '');
-  const authenticatedUser = response.locals.authenticatedUser as { id: string };
+  const authenticatedUser = response.locals.authenticatedUser as { id: string; role: string };
   if (!authenticatedUser || authenticatedUser.id !== userId) {
     response.status(401).json({ error: 'Authentication is required.' });
     return;
@@ -458,15 +546,19 @@ app.post('/api/auth/change-password', async (request, response) => {
     return;
   }
   try {
-    const result = await pool.query('SELECT password_hash FROM app_users WHERE id = $1', [userId]);
+    const result = await pool.query('SELECT password_hash, role FROM app_users WHERE id = $1', [userId]);
     const account = result.rows[0];
     if (!account || !(await bcrypt.compare(currentPassword, account.password_hash))) {
       response.status(401).json({ error: 'Current password is incorrect.' });
       return;
     }
     const passwordHash = await bcrypt.hash(newPassword, 12);
-    await pool.query('UPDATE app_users SET password_hash = $1, must_change_password = FALSE WHERE id = $2', [passwordHash, userId]);
-    response.json({ changed: true });
+    const updated = await pool.query(
+      'UPDATE app_users SET password_hash = $1, must_change_password = FALSE, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2 RETURNING token_version AS "tokenVersion"',
+      [passwordHash, userId],
+    );
+    const newToken = createToken({ id: userId, role: account.role, tokenVersion: updated.rows[0]?.tokenVersion ?? 2 });
+    response.json({ changed: true, token: newToken });
   } catch (error) {
     console.error('Failed to change password', error);
     response.status(500).json({ error: 'Failed to change password.' });
@@ -516,7 +608,7 @@ app.post('/api/users/:id/reset-password', async (request, response) => {
     }
     const passwordHash = await bcrypt.hash(temporaryPassword, 12);
     await pool.query(
-      'UPDATE app_users SET password_hash = $1, must_change_password = TRUE WHERE id = $2',
+      'UPDATE app_users SET password_hash = $1, must_change_password = TRUE, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2',
       [passwordHash, request.params.id],
     );
     response.json({ reset: true, mustChangePassword: true });

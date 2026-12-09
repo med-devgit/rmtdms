@@ -53,10 +53,15 @@ export const api = {
   },
 
   async changePassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
-    await request('/api/auth/change-password', {
+    const result = await request('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ userId, currentPassword, newPassword }),
-    });
+    }) as { changed?: boolean; token?: string } | undefined;
+    if (result?.token) {
+      const remember = Boolean(localStorage.getItem(TOKEN_KEY));
+      clearAuthToken();
+      (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, result.token);
+    }
   },
 
   async getUsers(): Promise<User[]> {

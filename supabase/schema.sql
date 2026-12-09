@@ -1,5 +1,5 @@
--- Run this once in the Supabase SQL Editor (Project -> SQL Editor -> New Query)
--- to initialize all required tables for the Data Management System.
+-- Run this in the Supabase SQL Editor (Project -> SQL Editor -> New Query).
+-- Safe to re-run on an existing database (all statements are idempotent).
 
 CREATE TABLE IF NOT EXISTS contact_records (
   id TEXT PRIMARY KEY,
@@ -74,8 +74,28 @@ CREATE TABLE IF NOT EXISTS app_users (
   department TEXT NOT NULL DEFAULT 'Operations',
   password_hash TEXT NOT NULL,
   must_change_password BOOLEAN NOT NULL DEFAULT TRUE,
+  token_version INTEGER NOT NULL DEFAULT 1,
   last_login TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
 CREATE UNIQUE INDEX IF NOT EXISTS app_users_username_key ON app_users (username);
+
+-- Distributed login rate-limiting table (works across Vercel serverless instances)
+CREATE TABLE IF NOT EXISTS login_attempts (
+  key TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  reset_at TIMESTAMPTZ NOT NULL
+);
+
+-- Enable Row Level Security (RLS) with NO public policies.
+-- This blocks Supabase's public PostgREST Data API (anon/authenticated keys)
+-- while allowing your Express backend (postgres role via DATABASE_URL) full access.
+ALTER TABLE public.contact_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.contact_batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.score_batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.quiz_batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.statistics_batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.login_attempts ENABLE ROW LEVEL SECURITY;
