@@ -7,37 +7,65 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { callMoodle, getMoodleConfig, MoodleApiError } from './moodle.js';
 
 const port = Number(process.env.API_PORT || 3004);
-const databaseUrl = process.env.DATABASE_URL;
+const isVercel = Boolean(process.env.VERCEL);
+const databaseUrl = process.env.DATABASE_URL?.trim();
 const placeholderValuePattern = /change_me|replace_me|your_|example|dummy|sample|default/i;
 
-const assertSecretValue = (name: string, value: string | undefined) => {
+const startupErrors: string[] = [];
+
+const validateSecretValue = (name: string, value: string | undefined) => {
   if (!value || placeholderValuePattern.test(value)) {
-    throw new Error(`${name} must be set to a real non-placeholder value. Do not use a committed .env file in production.`);
+    const message = `${name} must be set to a real non-placeholder value in environment variables.`;
+    if (isVercel) {
+      startupErrors.push(message);
+    } else {
+      throw new Error(`${message} Do not use a committed .env file in production.`);
+    }
   }
 };
 
+let pool!: Pool;
 if (!databaseUrl) {
-  throw new Error('DATABASE_URL is required to start the API server.');
+  const message = 'DATABASE_URL is missing in environment variables.';
+  if (isVercel) {
+    startupErrors.push(message);
+  } else {
+    throw new Error(message);
+  }
+} else {
+  try {
+    const databaseConnection = new URL(databaseUrl);
+    if (!databaseConnection.password || placeholderValuePattern.test(databaseConnection.password)) {
+      const message = 'DATABASE_URL must include a real PostgreSQL password (not a placeholder).';
+      if (isVercel) {
+        startupErrors.push(message);
+      } else {
+        throw new Error(message);
+      }
+    } else {
+      const isLocalDatabase = databaseConnection.hostname === 'localhost' || databaseConnection.hostname === '127.0.0.1';
+      pool = new Pool({
+        connectionString: databaseUrl,
+        ssl: isLocalDatabase ? undefined : { rejectUnauthorized: false },
+        max: isVercel ? 2 : 10,
+        idleTimeoutMillis: 10_000,
+        connectionTimeoutMillis: 10_000,
+        statement_timeout: 30_000,
+      });
+    }
+  } catch (urlError) {
+    const message = 'DATABASE_URL is not a valid PostgreSQL URL. If your password contains special characters (@, #, %, /, ?), URL-encode them.';
+    if (isVercel) {
+      startupErrors.push(message);
+    } else {
+      throw urlError;
+    }
+  }
 }
 
-const isVercel = Boolean(process.env.VERCEL);
-const databaseConnection = new URL(databaseUrl);
-if (!databaseConnection.password || placeholderValuePattern.test(databaseConnection.password)) {
-  throw new Error('DATABASE_URL must include a real PostgreSQL password after the colon and must not contain placeholder values.');
-}
-const isLocalDatabase = databaseConnection.hostname === 'localhost' || databaseConnection.hostname === '127.0.0.1';
-
-const pool = new Pool({
-  connectionString: databaseUrl,
-  ssl: isLocalDatabase ? undefined : { rejectUnauthorized: false },
-  max: isVercel ? 2 : 10,
-  idleTimeoutMillis: 10_000,
-  connectionTimeoutMillis: 10_000,
-  statement_timeout: 30_000,
-});
 const app = express();
-const authSecret = process.env.AUTH_SECRET;
-assertSecretValue('AUTH_SECRET', authSecret);
+const authSecret = process.env.AUTH_SECRET?.trim() || '';
+validateSecretValue('AUTH_SECRET', authSecret);
 const configuredOrigins = [
   ...(process.env.ALLOWED_ORIGINS || '').split(','),
   process.env.APP_URL || '',
@@ -47,9 +75,9 @@ const allowedOrigins = new Set([
   ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:3003', 'http://127.0.0.1:3003'] : []),
 ]);
 
-if (process.env.NODE_ENV === 'production') {
-  assertSecretValue('ADMIN_PASSWORD', process.env.ADMIN_PASSWORD);
-  assertSecretValue('MOODLE_TOKEN', process.env.MOODLE_TOKEN);
+if (process.env.NODE_ENV === 'production' && !isVercel) {
+  validateSecretValue('ADMIN_PASSWORD', process.env.ADMIN_PASSWORD);
+  validateSecretValue('MOODLE_TOKEN', process.env.MOODLE_TOKEN);
 }
 
 const createToken = (user: { id: string; role: string }) => {
@@ -79,6 +107,14 @@ app.use(cors({
   maxAge: 86400,
 }));
 app.use(express.json({ limit: isVercel ? '4mb' : '10mb' }));
+
+app.use('/api', (_request, response, next) => {
+  if (startupErrors.length > 0 || !pool) {
+    response.status(503).json({ error: `Server configuration error: ${startupErrors.join(' ')}` });
+    return;
+  }
+  next();
+});
 
 const initializeDatabase = async () => {
   await pool.query(`
