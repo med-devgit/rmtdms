@@ -11,5 +11,7 @@
 # Local docs, audit reports, and unused tooling
 *.md
 mcp/
+scripts/
+supabase/
 dist/
 node_modules/
