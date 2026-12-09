@@ -1,0 +1,15 @@
+# Local secrets (configure these in Vercel Project Settings -> Environment Variables instead)
+.env
+.env.local
+.env.*.local
+
+# Large local data exports and logs
+*.csv
+*.xlsx
+*.xls
+
+# Local docs, audit reports, and unused tooling
+*.md
+mcp/
+dist/
+node_modules/

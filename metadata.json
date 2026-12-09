@@ -1,0 +1,6 @@
+{
+  "name": "Data Management System",
+  "description": "Minimalist enterprise data management system with top navbar navigation, Manrope typography, Excel/CSV spreadsheet ingestion, and team RBAC governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
